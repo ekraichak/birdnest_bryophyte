@@ -1,0 +1,368 @@
+---
+title: "Bryophyte Nest Material Analysis"
+author: ''
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE
+)
+```
+
+## Overview
+
+This document reports the statistical analysis of bryophyte use in bird
+nests. Nest materials were weighed and bryophyte content expressed as a
+proportion of total dry weight. Three bryophyte groups were weighed
+separately: pleurocarp, acrocarp, and liverwort.
+
+**Analytical plan:**
+
+| Question | Method |
+|----|----|
+| Q1: Do birds prefer bryophytes overall (\> 50%)? | One-sample t-test on logit-transformed proportions vs. 0 |
+| Q2: Is pleurocarp the dominant bryophyte group (\> 1/3)? | One-sample t-test on logit-transformed proportions vs. logit(1/3) |
+| Q3a: What predicts total bryophyte proportion? | Beta regression + AICc model selection |
+
+------------------------------------------------------------------------
+
+## Packages
+
+```{r packages}
+library(betareg)
+library(DirichletReg)
+library(MuMIn)
+library(emmeans)
+library(tidyverse)
+```
+
+------------------------------------------------------------------------
+
+## Data Preparation
+
+Expected columns in `nests`:
+
+- `bryophyte_prop` — total bryophyte proportion (0–1, by dry weight)\
+- `non_prop` — non-bryophyte proportion (0–1, by dry weight)\
+- `pleurocarp_prop`, `acrocarp_prop`, `liverwort_prop` — proportion of
+  each bryophyte group within bryophytes (0–1)\
+- `nest_location` — factor: `"tree"` or `"ground"`\
+- `foraging_location` — factor: `"canopy"`, `"midstory"`,
+  `"understory"`\
+- `trail` — factor: 4 levels (altitude gradient, treated as fixed
+  effect)\
+- `nest_shape` — factor: 7 levels (excluded from models due to df
+  constraints)\
+- `pc_nest_size` — numeric: PC1 from PCA of nest dimension\
+- `pc_bird_size` — numeric: PC1 from PCA of bird size and mass\
+
+```{r data-prep}
+# Load your data
+source("data_combine.R")
+
+# Ensure correct factor levels
+nests <- nest_all %>%
+  mutate(
+    nest_location     = factor(nest_location),
+    foraging_location = factor(foraging_location),
+    trail             = factor(trail)
+  )
+
+nests
+```
+
+### Zero/one handling
+
+Beta regression and logit transformation cannot handle exact 0s or 1s.
+We apply the Smithson & Verkuilen (2006) transformation throughout:
+`prop_adj = (prop × (n − 1) + 0.5) / n`
+
+```{r zero-handling}
+n <- nrow(nests)
+
+nests <- nests %>%
+  mutate(
+    bryophyte_prop_adj  = (bryophyte_prop  * (n - 1) + 0.5) / n,
+    pleurocarp_prop_adj = (pleurocarp_prop * (n - 1) + 0.5) / n,
+    acrocarp_prop_adj   = (acrocarp_prop   * (n - 1) + 0.5) / n,
+    liverwort_prop_adj  = (liverwort_prop  * (n - 1) + 0.5) / n
+  )
+
+# Check zeros in raw data
+nests %>%
+  summarise(
+    zeros_bryophyte  = sum(bryophyte_prop  == 0),
+    ones_bryophyte   = sum(bryophyte_prop  == 1),
+    zeros_pleurocarp = sum(pleurocarp_prop == 0),
+    zeros_acrocarp   = sum(acrocarp_prop   == 0),
+    zeros_liverwort  = sum(liverwort_prop  == 0)
+  )
+```
+
+------------------------------------------------------------------------
+
+## Q1: Do Birds Prefer Bryophytes Overall?
+
+**Null hypothesis:** mean bryophyte proportion = 0.5\
+**Alternative:** mean bryophyte proportion \> 0.5\
+**Method:** One-sample t-test on logit-transformed proportions against
+logit(0.5) = 0
+
+### Descriptive statistics
+
+```{r q1-descriptive}
+nests %>%
+  group_by(species) %>% 
+  summarise(
+    n       = n(),
+    mean    = mean(bryophyte_prop),
+    median  = median(bryophyte_prop),
+    sd      = sd(bryophyte_prop),
+    min     = min(bryophyte_prop),
+    max     = max(bryophyte_prop)
+  ) %>% 
+  arrange(mean)
+```
+
+### Normality check
+
+```{r q1-normality}
+nests <- nests %>%
+  mutate(logit_bryophyte = log(bryophyte_prop_adj / (1 - bryophyte_prop_adj)))
+
+shapiro.test(nests$logit_bryophyte)
+```
+
+p-value is greater than 0.05. The transformed data is not different from
+normal distribution. t-test is okay.
+
+### One-sample t-test
+
+```{r q1-ttest}
+q1_test <- t.test(nests$logit_bryophyte, mu = 0, alternative = "greater")
+q1_test
+```
+
+P \> 0.05, so there is no preferences for bryophytes in this set of
+nests.
+
+------------------------------------------------------------------------
+
+## Q2: Is Pleurocarp the Dominant Bryophyte Group?
+
+**Null hypothesis:** pleurocarp proportion = 1/3 (equal representation
+of all three groups)\
+**Alternative:** pleurocarp proportion \> 1/3\
+**Method:** One-sample t-test on logit-transformed proportions against
+logit(1/3)
+
+### Descriptive statistics
+
+```{r q2-descriptive}
+nests %>%
+  summarise(
+    mean_pleurocarp  = mean(pleurocarp_prop),
+    mean_acrocarp    = mean(acrocarp_prop),
+    mean_liverwort   = mean(liverwort_prop),
+    zeros_acrocarp   = sum(acrocarp_prop == 0),
+    zeros_liverwort  = sum(liverwort_prop == 0)
+  )
+```
+
+### Normality check
+
+```{r q2-normality}
+nests <- nests %>%
+  mutate(logit_pleurocarp = log(pleurocarp_prop_adj / (1 - pleurocarp_prop_adj)))
+
+shapiro.test(nests$logit_pleurocarp)
+```
+
+p-value is greater than 0.05. The transformed data is not different from
+normal distribution. t-test is okay.
+
+### One-sample t-test
+
+```{r q2-ttest}
+logit_ref <- log((1/3) / (2/3))  # logit(1/3) = -0.693
+
+q2_test <- t.test(nests$logit_pleurocarp, mu = logit_ref, alternative = "greater")
+q2_test
+```
+
+P \< 0.001, clear preferences for pleurocarps as bryophyte materials.
+
+## Q3a: What Predicts Total Bryophyte Proportion?
+
+**Method:** Beta regression with AICc model selection\
+**Response:** `bryophyte_prop_adj` (Smithson & Verkuilen adjusted)\
+**Predictors:** `nest_location`, `foraging_location`, `pc_bird_size`\
+**Note:** `nest_shape` and `species` excluded due to degrees of freedom
+constraints (7 levels & 16 levels, n = 26)
+
+### Fit candidate models
+
+```{r q3a-models}
+models_3a <- list(
+  m_null       = betareg(bryophyte_prop_adj ~ 1, data = nests),
+  m_size      = betareg(bryophyte_prop_adj ~ pc_bird_size, data = nests),
+  m_nest       = betareg(bryophyte_prop_adj ~ nest_location, data = nests),
+  m_forage     = betareg(bryophyte_prop_adj ~ foraging_location, data = nests),
+  m_nest_size  = betareg(bryophyte_prop_adj ~ nest_location + pc_bird_size, data = nests),
+  m_forage_bs  = betareg(bryophyte_prop_adj ~ foraging_location + pc_bird_size, data = nests),
+  m_nest_forage_size = betareg(bryophyte_prop_adj ~ nest_location + foraging_location + pc_bird_size, data = nests)
+)
+```
+
+### AICc model comparison
+
+```{r q3a-aicc}
+# Compute AICc for each model
+aicc_vals <- sapply(models_3a, AICc)
+
+# Build model selection table
+model_table_3a <- data.frame(
+  model      = names(models_3a),
+  AICc       = aicc_vals,
+  delta_AICc = aicc_vals - min(aicc_vals)
+) |>
+  dplyr::arrange(delta_AICc) |>
+  dplyr::mutate(
+    weight = exp(-0.5 * delta_AICc) / sum(exp(-0.5 * delta_AICc))
+  )
+
+print(model_table_3a, digits = 3)
+```
+
+### Best model summary
+
+```{r q3a-best}
+summary(models_3a$m_nest)
+```
+
+summary by nest location
+
+```{r summary}
+nests %>% 
+  group_by(nest_location) %>% 
+  summarize(mean = mean(bryophyte_prop), 
+            sd = sd(bryophyte_prop))
+```
+
+------------------------------------------------------------------------
+
+# Graph 1: Bryophyte uses by species
+
+```{r graph1}
+pdf(file = "fig_usebyspecies.pdf", height = 5, width = 6)
+nests %>%
+  group_by(species, nest_location) %>%
+  summarise(
+    mean_prop = mean(bryophyte_prop),
+    sd_prop = sd(bryophyte_prop),
+    n = n()
+  ) %>%
+  ggplot(aes(x = reorder(species, mean_prop), y = mean_prop, color = nest_location)) +
+  geom_point(aes(size = n)) +
+  geom_segment(aes(y = mean_prop - sd_prop, yend = mean_prop + sd_prop)) +
+  scale_color_manual(values = c("#A0522D","#1B6C7B")) +
+  labs(x = "", y = "Mean bryophyte proportion",
+       size = "number of nests", color = "nest location") +
+  theme_minimal() +
+  theme(axis.text.y = element_text(face = "italic")) +
+  geom_hline(yintercept = 0.5, color = "red", linetype = 3) +
+  coord_flip()
+dev.off()
+```
+
+------------------------------------------------------------------------
+
+# Graph 2: Bryophyte group by species
+
+```{r graph2}
+## reorder species based on their proportion similarity
+bryo_prop <- nests %>% 
+  select(species, pleurocarp_prop, acrocarp_prop, liverwort_prop) %>% 
+  group_by(species) %>% 
+  summarize(across(where(is.numeric), mean)) %>% 
+  column_to_rownames("species")
+
+hc <- hclust(dist(bryo_prop), method = "complete")
+species_order <- hc$labels[hc$order]
+
+## location class
+
+location_colors <- nests %>%
+  distinct(species, nest_location) %>%
+  mutate(color = case_when(
+    nest_location == "ground"  ~ "#A0522D",
+    nest_location == "tree"  ~ "#1B6C7B",
+  )) %>% 
+  arrange(match(species, species_order))
+
+## foraging colors
+location_pal <- c(
+  "ground"  = "#A0522D",
+  "tree"  = "#1B6C7B"
+)
+
+## Plot
+pp <- nests %>% 
+  select(nest_location, foraging_location, species, pleurocarp_prop, acrocarp_prop, liverwort_prop) %>% 
+  pivot_longer(pleurocarp_prop:liverwort_prop, names_to = "group", values_to = "prop",) %>% 
+  group_by(nest_location, foraging_location, species, group) %>% 
+  summarize(mean_prop = mean(prop)) %>% 
+  mutate(species = factor(species, levels = species_order)) %>%
+  mutate(group = sub("_prop", "", group)) %>% 
+  ungroup() %>% 
+  ggplot(aes(y = species, x = group, fill = mean_prop)) +
+  geom_point(aes(color = nest_location), size = 0, show.legend = TRUE) +
+  geom_tile()  +
+  scale_fill_gradient(low = "#F2F7F7", high = "#045D5D") +
+  scale_color_manual(values = location_pal, name = "nest location") +
+  guides(color = guide_legend(override.aes = list(size = 3))) +
+  #facet_wrap(nest_location ~ ., scale = "free_y", space = "free_y") +
+  theme_minimal() +
+  theme(axis.text.y = element_text(face = "italic", 
+                                  color = location_colors$color), 
+        panel.grid = element_blank()) +
+  labs(x = "", y = "", fill = "mean proportion\n", color = "nest location")
+
+pp
+
+
+## graph
+pdf(file = "fig_heatmap.pdf", height = 4, width = 6)
+pp 
+dev.off()
+
+```
+
+------------------------------------------------------------------------
+
+# Graph 3
+
+```{r graph3}
+pdf(file = "fig_prop_size.pdf", height = 3, width = 5)
+nests %>% 
+  ggplot(aes(x = pc_bird_size, y = bryophyte_prop_adj, color = nest_location)) +
+  geom_point(alpha = 0.5, size = 2) + 
+  geom_smooth(method = "lm", se = F) +
+  scale_color_manual(values = c("#A0522D","#1B6C7B")) +
+  labs(x = "bird size (PC1)", 
+       y = "proportion of bryophytes in nest",
+       color = "nest location") +
+  theme_minimal()
+dev.off()
+```
+
+## Session Info
+
+```{r session}
+sessionInfo()
+```
